@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Travel Globe</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, "Segoe UI", sans-serif; }
+  #globe { position: fixed; inset: 0; }
+
+  #legend { position: fixed; left: 16px; top: 16px; color: #fff; font-size: 14px; line-height: 1.6;
+            background: rgba(0,0,0,.55); padding: 10px 14px; border-radius: 8px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
+
+  .btn { position: fixed; top: 16px; padding: 8px 14px; border: 0; border-radius: 8px;
+         background: rgba(255,255,255,.15); color: #fff; font-size: 14px; cursor: pointer; }
+  .btn:hover { background: rgba(255,255,255,.3); }
+  #replay { right: 16px; }
+  #mute { right: 128px; }
+
+  #caption { position: fixed; left: 50%; bottom: 7%; transform: translateX(-50%); text-align: center; color: #fff;
+             max-width: 82vw; padding: 14px 26px; border-radius: 14px; background: rgba(0,0,0,.38);
+             text-shadow: 0 2px 10px rgba(0,0,0,.8); opacity: 0; transition: opacity .3s; pointer-events: none; }
+  #caption.show { opacity: 1; }
+  #caption .meta { font-size: clamp(22px, 3.4vw, 40px); font-weight: 700; letter-spacing: .01em; }
+  #caption .year { color: #ffd23f; margin-right: 14px; }
+  #caption .tag { display: inline-block; margin: 6px 0 2px; padding: 2px 10px; border-radius: 999px;
+                  background: rgba(255,210,63,.9); color: #222; font-size: 13px; font-weight: 700; letter-spacing: .04em;
+                  text-shadow: none; }
+  #caption .tag:empty { display: none; }
+  #caption .comment { margin-top: 6px; font-size: clamp(17px, 2.5vw, 30px); font-style: italic; }
+
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+           background: rgba(0,0,0,.82); color: #fff; z-index: 10; text-align: center; }
+  #start h1 { margin: 0 0 8px; font-size: clamp(32px, 6vw, 64px); }
+  #start p { margin: 0 0 28px; opacity: .75; font-size: 16px; }
+  #start button { padding: 14px 34px; border: 0; border-radius: 999px; background: #ffaa3c; color: #1a1a1a;
+                  font-size: 18px; font-weight: 700; cursor: pointer; }
+  #start button:hover { background: #ffc266; }
+</style>
+</head>
+<body>
+<div id="globe"></div>
+
+<div id="legend">
+  <div><span class="dot" style="background:#4da3ff"></span>Start (Seoul)</div>
+  <div><span class="dot" style="background:#ff5a5f"></span>Trip</div>
+  <div><span class="dot" style="background:#ffd23f"></span>Lived here</div>
+  <div><span class="dot" style="background:#ffaa3c"></span>Visited country</div>
+</div>
+<button id="mute" class="btn">🔊 Sound on</button>
+<button id="replay" class="btn">▶ Replay</button>
+
+<div id="caption">
+  <div class="meta"><span class="year"></span><span class="city"></span></div>
+  <div class="tag"></div>
+  <div class="comment"></div>
+</div>
+
+<div id="start">
+  <h1>Travel Globe</h1>
+  <p>Turn your sound on, then press play.</p>
+  <button id="startBtn">▶ Play</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/globe.gl@2.27.2/dist/globe.gl.min.js"></script>
+<script src="data.js"></script>
+<script>
+  // 전체 길이를 TOTAL_MS에 맞춘다: 시작 + 거주지(길게) + 나머지 곳(균등) + 끝.
+  const TOTAL_MS = 120000;     // 2분
+  const INTRO_MS = 1500;       // 서울에서 시작하기 전 대기
+  const OUTRO_MS = 3000;       // 마지막 곳 뒤, 지구본이 멀어지는 시간
+  const RESIDENCE_MS = 6000;   // 거주지에 쓰는 시간
+  const FLY_MS = 1100;         // 카메라 이동 시간
+  const nResidence = STOPS.filter(s => s.residence).length;
+  const STOP_MS = (TOTAL_MS - INTRO_MS - OUTRO_MS - nResidence * RESIDENCE_MS) / (STOPS.length - nResidence); // 한 곳(이동 포함)
+  const BGM_SRC = null;        // 배경음악 파일 경로(예: 'assets/bgm.mp3'). 아직 없음.
+  const speed = parseFloat(new URLSearchParams(location.search).get('speed')) || 1; // 시험용 배속
+
+  const COUNTRIES_URL = 'https://raw.githubusercontent.com/vasturiano/globe.gl/master/example/datasets/ne_110m_admin_0_countries.geojson';
+  const ALIAS = { 'Czechia': ['Czechia', 'Czech Republic'] };
+  const SMALL_REGIONS = ['Hong Kong', 'Macao']; // 경계 데이터에 없어 표식으로 보여 준다
+
+  const visited = new Set();
+  let shownPoints = [];
+  let arcs = [];
+  let token = 0;
+
+  const names = (d) => [d.properties.ADMIN, d.properties.NAME, d.properties.NAME_LONG].filter(Boolean);
+  const isVisited = (d) => names(d).some(n => visited.has(n));
+  const capColor = (d) => isVisited(d) ? 'rgba(255,170,60,0.78)' : 'rgba(0,0,0,0)';
+  const altitude = (d) => isVisited(d) ? 0.012 : 0.003;
+
+  const globe = Globe()(document.getElementById('globe'))
+    .globeImageUrl('https://unpkg.com/three-globe@2.27.1/example/img/earth-blue-marble.jpg')
+    .backgroundColor('#000')
+    .polygonsData([])
+    .polygonCapColor(capColor)
+    .polygonSideColor(() => 'rgba(0,0,0,0)')
+    .polygonStrokeColor(() => 'rgba(255,255,255,0.22)')
+    .polygonAltitude(altitude)
+    .polygonsTransitionDuration(500)
+    .pointsData([])
+    .pointLat('lat').pointLng('lng').pointColor('color')
+    .pointAltitude(0.02).pointRadius('r')
+    .arcsData([])
+    .arcColor(() => ['#ffd23f', '#ff5a5f'])
+    .arcStroke(0.45)
+    .arcAltitudeAutoScale(0.45)
+    .arcDashLength(0.5).arcDashGap(0.15).arcDashAnimateTime(FLY_MS)
+    .ringsData([])
+    .ringColor(() => (t) => `rgba(255,210,63,${1 - t})`)
+    .ringMaxRadius(4).ringPropagationSpeed(3).ringRepeatPeriod(800);
+
+  globe.controls().autoRotate = false;
+  globe.controls().enableZoom = false;
+  globe.pointOfView({ lat: START.lat, lng: START.lng, altitude: 1.8 }, 0);
+
+  let countries = [];
+  const countriesReady = fetch(COUNTRIES_URL)
+    .then(r => r.json())
+    .then(d => { countries = d.features; globe.polygonsData(countries); })
+    .catch(e => console.error('Could not load country borders', e));
+
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  // ---------- 소리 ----------
+  let actx = null, master = null, bgm = null, muted = false;
+  const SCALE = [523.25, 587.33, 659.25, 783.99, 880, 1046.5]; // C5 D5 E5 G5 A5 C6
+
+  function initAudio() {
+    if (actx) return;
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    master = actx.createGain();
+    master.gain.value = muted ? 0 : 0.5;
+    master.connect(actx.destination);
+    if (BGM_SRC) {
+      bgm = new Audio(BGM_SRC);
+      bgm.loop = true; bgm.volume = muted ? 0 : 0.45;
+    }
+  }
+  // 코드로 합성하는 배경음악: C - G - Am - F 화음이 느리게 이어지고, 그 위에 부드러운 아르페지오가 얹힌다.
+  const CHORDS = [[261.63, 329.63, 392.00], [196.00, 246.94, 293.66], [220.00, 261.63, 329.63], [174.61, 220.00, 261.63]];
+  const BASS = [65.41, 49.00, 55.00, 43.65];
+  const BEAT = 0.6;                 // 약 100 BPM
+  const CHORD_SEC = BEAT * 8;       // 화음 하나는 8박
+  const ARP = [0, 1, 2, 1, 2, 1, 0, 1];
+  let synth = null;
+
+  function padNote(freq, t, dur, out) {
+    [['sine', -4], ['triangle', 4]].forEach(([type, cents]) => {
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.type = type; o.frequency.value = freq; o.detune.value = cents;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.03, t + 1.2);
+      g.gain.setValueAtTime(0.03, t + dur - 0.2);
+      g.gain.linearRampToValueAtTime(0.0001, t + dur + 1.4);
+      o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 1.5);
+    });
+  }
+  function pluck(freq, t, out) {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'triangle'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.035, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+    o.connect(g); g.connect(out); o.start(t); o.stop(t + 1);
+  }
+  function bgmTick() {
+    const s = synth; if (!s) return;
+    const now = actx.currentTime;
+    while (s.nextChord < now + 0.6) {
+      const c = s.chordN % CHORDS.length;
+      CHORDS[c].forEach(f => padNote(f, s.nextChord, CHORD_SEC, s.out));
+      padNote(BASS[c], s.nextChord, CHORD_SEC, s.out);
+      s.nextChord += CHORD_SEC; s.chordN++;
+    }
+    while (s.nextArp < now + 0.3) {
+      const c = Math.floor((s.nextArp - s.start) / CHORD_SEC) % CHORDS.length;
+      pluck(CHORDS[c][ARP[s.arpN % ARP.length]] * 2, s.nextArp, s.out);
+      s.nextArp += BEAT / 2; s.arpN++;
+    }
+  }
+  function fadeOutBgm(sec) {
+    if (bgm) { bgm.pause(); }
+    if (!synth) return;
+    clearInterval(synth.timer);
+    const g = synth.out.gain, now = actx.currentTime;
+    g.cancelScheduledValues(now); g.setValueAtTime(g.value, now); g.linearRampToValueAtTime(0.0001, now + sec);
+    synth = null;
+  }
+  function startBgm() {
+    fadeOutBgm(0.3);
+    if (bgm) { bgm.currentTime = 0; bgm.volume = muted ? 0 : 0.45; bgm.play().catch(() => {}); return; }
+    if (!actx) return;
+    const out = actx.createGain(), lp = actx.createBiquadFilter(), now = actx.currentTime;
+    lp.type = 'lowpass'; lp.frequency.value = 1400;
+    out.gain.setValueAtTime(0.0001, now); out.gain.linearRampToValueAtTime(1, now + 3);
+    out.connect(lp); lp.connect(master);
+    const start = now + 0.1;
+    synth = { out, start, nextChord: start, chordN: 0, nextArp: start, arpN: 0, timer: setInterval(bgmTick, 100) };
+    bgmTick();
+  }
+
+  function whoosh(sec) {
+    if (!actx) return;
+    const t = actx.currentTime, len = Math.max(1, Math.floor(actx.sampleRate * sec));
+    const buf = actx.createBuffer(1, len, actx.sampleRate), data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 0.8;
+    f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(2200, t + sec);
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.22, t + sec * 0.4);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + sec);
+    src.connect(f); f.connect(g); g.connect(master); src.start(t);
+  }
+  function tone(freq, sec, vol) {
+    if (!actx) return;
+    const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + sec);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t + sec + 0.05);
+  }
+  const ping = (n) => tone(SCALE[(n * 3) % SCALE.length], 0.7, 0.3);
+  const chord = (notes) => notes.forEach(f => tone(f, 1.8, 0.22));
+
+  document.getElementById('mute').addEventListener('click', () => {
+    muted = !muted;
+    document.getElementById('mute').textContent = muted ? '🔇 Sound off' : '🔊 Sound on';
+    if (master) master.gain.value = muted ? 0 : 0.5;
+    if (bgm) bgm.volume = muted ? 0 : 0.45;
+  });
+
+  // ---------- 글자 ----------
+  const cap = document.getElementById('caption');
+  function showCaption(s) {
+    cap.querySelector('.year').textContent = s.year;
+    cap.querySelector('.city').textContent = s.city;
+    cap.querySelector('.tag').textContent = s.residence ? 'LIVED HERE' : s.stay ? 'STAYED HERE' : s.revisit ? 'BACK AGAIN' : '';
+    cap.querySelector('.comment').textContent = '“' + s.comment + '”';
+    cap.classList.add('show');
+  }
+  const hideCaption = () => cap.classList.remove('show');
+
+  // ---------- 지구본 ----------
+  function distanceDeg(a, b) {
+    const R = Math.PI / 180;
+    const d = Math.acos(Math.min(1, Math.max(-1,
+      Math.sin(a.lat * R) * Math.sin(b.lat * R) +
+      Math.cos(a.lat * R) * Math.cos(b.lat * R) * Math.cos((a.lng - b.lng) * R))));
+    return d / R;
+  }
+  const viewAltitude = (a, b) => Math.min(2.4, Math.max(1.0, 1.0 + distanceDeg(a, b) / 180 * 1.6));
+
+  function paintCountry(name) {
+    (ALIAS[name] || [name]).forEach(n => visited.add(n));
+    globe.polygonCapColor(capColor).polygonAltitude(altitude);
+  }
+
+  async function play() {
+    const my = ++token;
+    document.getElementById('start').style.display = 'none';
+    hideCaption();
+    await countriesReady;
+    visited.clear(); arcs = []; shownPoints = [];
+    globe.polygonCapColor(capColor).polygonAltitude(altitude);
+    globe.arcsData([]).ringsData([]);
+    shownPoints = [{ lat: START.lat, lng: START.lng, color: '#4da3ff', r: 0.55, key: 'start' }];
+    globe.pointsData(shownPoints);
+    globe.pointOfView({ lat: START.lat, lng: START.lng, altitude: 1.8 }, 0);
+    startBgm();
+    window.__t0 = performance.now(); window.__t1 = null; // 시험용: 길이 측정
+    await sleep(INTRO_MS / speed);
+
+    let prev = START;
+    for (const s of STOPS) {
+      if (my !== token) return;
+      const total = (s.residence ? RESIDENCE_MS : STOP_MS) / speed;
+      const fly = Math.min(FLY_MS / speed, total * 0.6);
+      const fade = Math.min(300 / speed, total * 0.15);
+
+      arcs = [...arcs.slice(-2), { startLat: prev.lat, startLng: prev.lng, endLat: s.lat, endLng: s.lng }];
+      globe.arcsData(arcs);
+      globe.ringsData([]);
+      globe.pointOfView({ lat: s.lat, lng: s.lng, altitude: viewAltitude(prev, s) }, fly);
+      whoosh(fly / 1000);
+      showCaption(s); // 이동을 시작할 때부터 보여 줘서 읽을 시간을 늘린다
+      await sleep(fly);
+      if (my !== token) return;
+
+      const key = `${s.lat},${s.lng}`;
+      if (!shownPoints.some(p => p.key === key)) {
+        shownPoints = [...shownPoints, {
+          lat: s.lat, lng: s.lng, key,
+          color: s.residence ? '#ffd23f' : '#ff5a5f',
+          r: SMALL_REGIONS.includes(s.country) ? 0.9 : 0.4,
+        }];
+        globe.pointsData(shownPoints);
+      }
+      paintCountry(s.country);
+      globe.ringsData([{ lat: s.lat, lng: s.lng }]);
+      if (s.residence) chord([392, 523.25, 659.25]); else ping(s.n);
+
+      await sleep(total - fly - fade);
+      hideCaption();
+      await sleep(fade);
+      prev = s;
+    }
+    if (my !== token) return;
+    globe.ringsData([]).arcsData([]);
+    chord([261.63, 329.63, 392, 523.25]);
+    fadeOutBgm(4);
+    globe.pointOfView({ lat: 20, lng: 20, altitude: 2.8 }, 2500 / speed);
+    await sleep(OUTRO_MS / speed);
+    if (my === token) window.__t1 = performance.now();
+  }
+
+  function begin() { initAudio(); if (actx.state === 'suspended') actx.resume(); play(); }
+  document.getElementById('startBtn').addEventListener('click', begin);
+  document.getElementById('replay').addEventListener('click', begin);
+  window.begin = begin; // 시험용
+</script>
+</body>
+</html>
